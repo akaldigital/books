@@ -1,0 +1,19 @@
+[mcp_servers.drizzle]
+command = "npx"
+args = ["--no-install", "drizzle-kit", "mcp"]
+cwd = "/Users/radenpioneer/projects/books"
+
+[mcp_servers.cloudflare]
+enabled = false
+
+[mcp_servers.cloudflare_books]
+url = "https://mcp.cloudflare.com/mcp"
+http_headers_helper = '''
+node -e '
+  const { readFileSync } = require("node:fs");
+  const { parseEnv } = require("node:util");
+  const { CLOUDFLARE_API_TOKEN: token } = parseEnv(readFileSync(process.argv[1], "utf8"));
+  if (!token) throw new Error("CLOUDFLARE_API_TOKEN is missing from .env.cf");
+  process.stdout.write(JSON.stringify({ Authorization: "Bearer " + token }));
+' /Users/radenpioneer/projects/books/.env.cf
+'''

@@ -12,6 +12,7 @@
     "publish": false
   },
   "dependencies": {
+    "drizzle-orm": "^1.0.0-rc.6",
     "hono": "4.11.1",
     "react": "19.2.1",
     "react-dom": "19.2.1"
@@ -23,6 +24,7 @@
     "@types/react": "19.2.7",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "5.1.1",
+    "drizzle-kit": "^1.0.0-rc.6",
     "eslint": "9.39.2",
     "eslint-plugin-react-hooks": "7.0.1",
     "eslint-plugin-react-refresh": "0.4.24",
