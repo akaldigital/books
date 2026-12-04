@@ -16,11 +16,10 @@ Spesifikasi MVP yang siap diimplementasikan untuk pembukuan resmi, pengelolaan p
 
 ## Decisions so far
 
-<!-- Tambahkan ringkasan dan tautan ketika tiket ditutup. -->
+- [Cakupan Jenis Transaksi Akal Digital](issues/01-jenis-transaksi.md) menetapkan transaksi yang dicakup rilis pertama beserta skenario simulasi dan contoh bukti pendukung.
 
 ## Not yet specified
 
-- Aturan pencatatan dan perlakuan akuntansi per jenis transaksi setelah contoh dan dokumen pendukung tersedia.
 - Kebutuhan format, acuan pelaporan, atau bukti pemeriksaan eksternal yang lebih spesifik setelah kebutuhan laporan dan pihak pemeriksa diketahui.
 - Kasus penerimaan lintas modul setelah alur proyek, jurnal, pelaporan, dan akses ditetapkan.
 

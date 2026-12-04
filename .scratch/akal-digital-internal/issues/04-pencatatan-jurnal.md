@@ -9,4 +9,4 @@ Blocked by: 01, 02
 
 Untuk jenis transaksi yang disepakati, kapan transaksi diakui, bagaimana bukti transaksi menghasilkan entri jurnal, dan kapan entri tersebut mulai memengaruhi buku besar serta laporan? Sepakati kebutuhan bagan akun, pemeriksaan sebelum pembukuan, dan cara menangani entri yang keliru atau tercatat ganda.
 
-Uji keputusan pada contoh tagihan yang dibayar sebagian dan contoh jurnal yang baru diketahui keliru setelah masuk laporan.
+Gunakan skenario simulasi dan contoh bukti dari [Cakupan Jenis Transaksi Akal Digital](01-jenis-transaksi.md#answer) untuk menetapkan aturan pencatatan setiap jenis transaksi. Uji alurnya pada tagihan yang dibayar sebagian dan jurnal yang baru diketahui keliru setelah masuk laporan.
