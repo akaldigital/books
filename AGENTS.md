@@ -60,3 +60,17 @@ If the application uses Durable Objects or Workflows, refer to the relevant best
 
 - Durable Objects: https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/
 - Workflows: https://developers.cloudflare.com/workflows/build/rules-of-workflows/
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in `.scratch/<feature>/`. See `docs/agents/issue-tracker.md` when publishing or fetching work.
+
+### Triage labels
+
+Use the default triage labels. See `docs/agents/triage-labels.md` when reading or setting triage status.
+
+### Domain docs
+
+This repo uses a single-context layout. See `docs/agents/domain.md` before exploring the codebase.
