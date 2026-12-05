@@ -1,3 +1,4 @@
+import { completeProject, deliverableRoutes } from "./project-deliverables";
 import { expenseRoutes } from "./expenses";
 import { clientBillingRoutes } from "./client-billing";
 import { journalRoutes } from "./journals";
@@ -510,6 +511,322 @@ export function createApp(
     const entries = await c.env.DB.prepare("SELECT id, account_id, side, amount_minor FROM journal_entries WHERE transfer_id = ?")
       .bind(c.req.param("id")).all();
     return c.json({ transfer, entries: entries.results });
+  });
+
+  application.post("/api/projects", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "leader");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    let body: { name?: unknown; picUserId?: unknown; initialTargetDate?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid project" }, 400);
+    }
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    const picUserId = typeof body?.picUserId === "string" ? body.picUserId.trim() : "";
+    if (!name || name.length > 160 || !picUserId || !isValidIsoDate(body?.initialTargetDate)) {
+      return c.json({ error: "name, PIC, and valid initial target date are required" }, 400);
+    }
+    const targetIsPic = await c.env.DB.prepare(
+      "SELECT books_members.user_id FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL",
+    ).bind(picUserId).first<{ user_id: string }>();
+    if (!targetIsPic) return c.json({ error: "assigned user must have active PIC access" }, 400);
+
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    const initialTargetDate = body.initialTargetDate;
+    try {
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(
+          "INSERT INTO projects (id, name, status, status_changed_at, initial_target_date, current_target_date, created_by, created_at, updated_at) SELECT ?, ?, 'waiting_start', ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL)",
+        ).bind(id, name, now, initialTargetDate, initialTargetDate, authorization.principal.id, now, now, picUserId),
+        c.env.DB.prepare(
+          "INSERT INTO project_assignments (id, project_id, pic_user_id, assigned_by, assigned_at) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL)",
+        ).bind(crypto.randomUUID(), id, picUserId, authorization.principal.id, now, picUserId),
+        c.env.DB.prepare(
+          "INSERT INTO project_status_history (id, project_id, from_status, to_status, changed_by, changed_at) VALUES (?, ?, NULL, 'waiting_start', ?, ?)",
+        ).bind(crypto.randomUUID(), id, authorization.principal.id, now),
+      ]);
+      if (!results[0]?.meta.changes) return c.json({ error: "assigned user must have active PIC access" }, 400);
+    } catch {
+      return c.json({ error: "project could not be created" }, 409);
+    }
+    return c.json({ project: {
+      id, name, status: "waiting_start", statusChangedAt: now,
+      initialTargetDate, currentTargetDate: initialTargetDate, picUserId,
+    } }, 201);
+  });
+
+  application.patch("/api/projects/:id/assignment", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "leader");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    let body: { picUserId?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid assignment" }, 400);
+    }
+    const picUserId = typeof body?.picUserId === "string" ? body.picUserId.trim() : "";
+    if (!picUserId) return c.json({ error: "PIC is required" }, 400);
+    const targetIsPic = await c.env.DB.prepare(
+      "SELECT books_members.user_id FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL",
+    ).bind(picUserId).first<{ user_id: string }>();
+    if (!targetIsPic) return c.json({ error: "assigned user must have active PIC access" }, 400);
+
+    const id = c.req.param("id");
+    const project = await c.env.DB.prepare(
+      "SELECT id, status FROM projects WHERE id = ?",
+    ).bind(id).first<{ id: string; status: string }>();
+    if (!project) return c.json({ error: "project not found" }, 404);
+    if (project.status === "completed" || project.status === "cancelled") {
+      return c.json({ error: "terminal project cannot be reassigned" }, 409);
+    }
+    const current = await c.env.DB.prepare(
+      "SELECT pic_user_id FROM project_assignments WHERE project_id = ? AND ended_at IS NULL",
+    ).bind(id).first<{ pic_user_id: string }>();
+    if (!current) return c.json({ error: "project has no active PIC assignment" }, 409);
+    if (current.pic_user_id === picUserId) {
+      return c.json({ project: { id, picUserId, status: project.status } });
+    }
+    const now = Date.now();
+    try {
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(
+          "UPDATE project_assignments SET ended_at = ? WHERE project_id = ? AND ended_at IS NULL AND pic_user_id = ? AND EXISTS (SELECT 1 FROM projects WHERE id = ? AND status IN ('waiting_start', 'in_progress')) AND EXISTS (SELECT 1 FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL)",
+        ).bind(now, id, current.pic_user_id, id, picUserId),
+        c.env.DB.prepare(
+          "INSERT INTO project_assignments (id, project_id, pic_user_id, assigned_by, assigned_at) SELECT ?, projects.id, ?, ?, ? FROM projects WHERE projects.id = ? AND projects.status IN ('waiting_start', 'in_progress') AND EXISTS (SELECT 1 FROM project_assignments WHERE project_id = ? AND ended_at = ? AND pic_user_id = ?) AND EXISTS (SELECT 1 FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL)",
+        ).bind(crypto.randomUUID(), picUserId, authorization.principal.id, now, id, id, now, current.pic_user_id, picUserId),
+      ]);
+      if (!results[0]?.meta.changes) return c.json({ error: "project assignment changed" }, 409);
+    } catch {
+      return c.json({ error: "project assignment could not be changed" }, 409);
+    }
+    return c.json({ project: { id, picUserId, status: project.status } });
+  });
+
+  application.patch("/api/projects/:id/targets", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "leader");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    let body: { currentTargetDate?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid project target" }, 400);
+    }
+    if (!isValidIsoDate(body?.currentTargetDate)) return c.json({ error: "valid current target date is required" }, 400);
+    const id = c.req.param("id");
+    const result = await c.env.DB.prepare(
+      "UPDATE projects SET current_target_date = ?, updated_at = ? WHERE id = ? AND status IN ('waiting_start', 'in_progress')",
+    ).bind(body.currentTargetDate, Date.now(), id).run();
+    if (!result.meta.changes) {
+      const exists = await c.env.DB.prepare("SELECT id FROM projects WHERE id = ?").bind(id).first<{ id: string }>();
+      return exists
+        ? c.json({ error: "terminal project target cannot be changed" }, 409)
+        : c.json({ error: "project not found" }, 404);
+    }
+    const project = await c.env.DB.prepare(
+      "SELECT id, initial_target_date, current_target_date FROM projects WHERE id = ?",
+    ).bind(id).first<{ id: string; initial_target_date: string; current_target_date: string }>();
+    return c.json({ project: {
+      id, initialTargetDate: project!.initial_target_date, currentTargetDate: project!.current_target_date,
+    } });
+  });
+
+  application.post("/api/projects/:id/start", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "pic");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    const id = c.req.param("id");
+    const assigned = await c.env.DB.prepare(
+      "SELECT projects.status FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL WHERE projects.id = ? AND project_assignments.pic_user_id = ?",
+    ).bind(id, authorization.principal.id).first<{ status: string }>();
+    if (!assigned) return c.json({ error: "project not found" }, 404);
+    if (assigned.status !== "waiting_start") return c.json({ error: "only waiting projects can be started" }, 409);
+    const now = Date.now();
+    const eventId = crypto.randomUUID();
+    try {
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(
+          "INSERT INTO project_status_history (id, project_id, from_status, to_status, changed_by, changed_at) SELECT ?, projects.id, 'waiting_start', 'in_progress', ?, ? FROM projects WHERE projects.id = ? AND projects.status = 'waiting_start' AND EXISTS (SELECT 1 FROM project_assignments WHERE project_id = projects.id AND pic_user_id = ? AND ended_at IS NULL) AND EXISTS (SELECT 1 FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL)",
+        ).bind(eventId, authorization.principal.id, now, id, authorization.principal.id, authorization.principal.id),
+        c.env.DB.prepare(
+          "UPDATE projects SET status = 'in_progress', status_changed_at = ?, cancellation_reason = NULL, updated_at = ? WHERE id = ? AND status = 'waiting_start' AND EXISTS (SELECT 1 FROM project_assignments WHERE project_id = ? AND pic_user_id = ? AND ended_at IS NULL) AND EXISTS (SELECT 1 FROM books_members JOIN books_member_roles ON books_member_roles.user_id = books_members.user_id WHERE books_members.user_id = ? AND books_members.revoked_at IS NULL AND books_member_roles.role = 'pic' AND books_member_roles.revoked_at IS NULL) AND EXISTS (SELECT 1 FROM project_status_history WHERE id = ? AND project_id = ? AND to_status = 'in_progress')",
+        ).bind(now, now, id, id, authorization.principal.id, authorization.principal.id, eventId, id),
+      ]);
+      if (!results[0]?.meta.changes || !results[1]?.meta.changes) return c.json({ error: "project is no longer waiting to start" }, 409);
+    } catch {
+      return c.json({ error: "project could not be started" }, 409);
+    }
+    return c.json({ project: { id, status: "in_progress", statusChangedAt: now } });
+  });
+
+  application.post("/api/projects/:id/cancel", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "leader");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    let body: { reason?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "cancellation reason is required" }, 400);
+    }
+    const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+    if (!reason || reason.length > 500) return c.json({ error: "cancellation reason is required" }, 400);
+    const id = c.req.param("id");
+    const current = await c.env.DB.prepare("SELECT status FROM projects WHERE id = ?")
+      .bind(id).first<{ status: string }>();
+    if (!current) return c.json({ error: "project not found" }, 404);
+    if (current.status !== "waiting_start" && current.status !== "in_progress") {
+      return c.json({ error: "project cannot be cancelled from its current status" }, 409);
+    }
+    const now = Date.now();
+    const eventId = crypto.randomUUID();
+    try {
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(
+          "INSERT INTO project_status_history (id, project_id, from_status, to_status, changed_by, changed_at, reason) SELECT ?, projects.id, ?, 'cancelled', ?, ?, ? FROM projects WHERE projects.id = ? AND projects.status = ?",
+        ).bind(eventId, current.status, authorization.principal.id, now, reason, id, current.status),
+        c.env.DB.prepare(
+          "UPDATE projects SET status = 'cancelled', cancellation_reason = ?, status_changed_at = ?, updated_at = ? WHERE id = ? AND status = ? AND EXISTS (SELECT 1 FROM project_status_history WHERE id = ? AND project_id = ? AND to_status = 'cancelled')",
+        ).bind(reason, now, now, id, current.status, eventId, id),
+      ]);
+      if (!results[0]?.meta.changes || !results[1]?.meta.changes) return c.json({ error: "project status changed" }, 409);
+    } catch {
+      return c.json({ error: "project could not be cancelled" }, 409);
+    }
+    return c.json({ project: { id, status: "cancelled", statusChangedAt: now, cancellationReason: reason } });
+  });
+
+  application.use("/api/projects/:id/deliverables/*", async (c, next) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "leader");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    c.set("principal", authorization.principal);
+    await next();
+  });
+  application.route("/api/projects", deliverableRoutes(isValidIsoDate));
+
+  application.post("/api/projects/:id/complete", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "leader");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    const id = c.req.param("id");
+    const project = await c.env.DB.prepare("SELECT id FROM projects WHERE id = ?").bind(id).first<{ id: string }>();
+    if (!project) return c.json({ error: "project not found" }, 404);
+    const now = Date.now();
+    try {
+      if (!await completeProject(c.env.DB, id, authorization.principal.id, now)) {
+        return c.json({ error: "deliverable acceptance evidence is unavailable or project cannot be completed" }, 409);
+      }
+    } catch {
+      return c.json({ error: "project could not be completed" }, 409);
+    }
+    return c.json({ project: { id, status: "completed", statusChangedAt: now } });
+  });
+
+  const projectView = (row: {
+    id: string;
+    name: string;
+    status: string;
+    status_changed_at: number;
+    initial_target_date: string;
+    current_target_date: string;
+    pic_user_id: string;
+    cancellation_reason?: string | null;
+  }, principal: Principal) => {
+    const view: Record<string, unknown> = {
+      id: row.id,
+      name: row.name,
+      status: row.status,
+      statusChangedAt: row.status_changed_at,
+      initialTargetDate: row.initial_target_date,
+      currentTargetDate: row.current_target_date,
+      picUserId: row.pic_user_id,
+    };
+    const canReadInternalHistory = principal.roles.includes("leader") || principal.roles.includes("bookkeeper");
+    if (canReadInternalHistory && row.cancellation_reason) view.cancellationReason = row.cancellation_reason;
+    return view;
+  };
+
+  application.get("/api/projects", async (c) => {
+    let principal: Principal | null;
+    try {
+      principal = await resolvePrincipal(c);
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (!principal) return c.json({ error: "unauthorized" }, 401);
+    const mayReadProjects = principal.roles.some((role) => role === "leader" || role === "bookkeeper" || role === "pic");
+    if (!mayReadProjects) return c.json({ error: "forbidden" }, 403);
+    const hasBroadScope = principal.roles.includes("leader") || principal.roles.includes("bookkeeper");
+    const projects = hasBroadScope
+      ? await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL ORDER BY projects.name, projects.id`)
+        .all<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; pic_user_id: string; cancellation_reason: string | null }>()
+      : await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL WHERE project_assignments.pic_user_id = ? ORDER BY projects.name, projects.id`)
+        .bind(principal.id).all<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; pic_user_id: string; cancellation_reason: string | null }>();
+    return c.json({ projects: projects.results.map((project) => projectView(project, principal)) });
+  });
+
+  application.get("/api/projects/:id", async (c) => {
+    let principal: Principal | null;
+    try {
+      principal = await resolvePrincipal(c);
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (!principal) return c.json({ error: "unauthorized" }, 401);
+    const mayReadProjects = principal.roles.some((role) => role === "leader" || role === "bookkeeper" || role === "pic");
+    if (!mayReadProjects) return c.json({ error: "forbidden" }, 403);
+    const project = await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL WHERE projects.id = ?`)
+      .bind(c.req.param("id")).first<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; cancellation_reason: string | null; pic_user_id: string }>();
+    if (!project) return c.json({ error: "project not found" }, 404);
+    const hasBroadScope = principal.roles.includes("leader") || principal.roles.includes("bookkeeper");
+    if (!hasBroadScope && (!principal.roles.includes("pic") || project.pic_user_id !== principal.id)) {
+      return c.json({ error: "project not found" }, 404);
+    }
+    const statusRows = await c.env.DB.prepare(
+      "SELECT from_status, to_status, changed_by, changed_at, reason FROM project_status_history WHERE project_id = ? ORDER BY changed_at, rowid",
+    ).bind(project.id).all<{ from_status: string | null; to_status: string; changed_by: string; changed_at: number; reason: string | null }>();
+    const view = projectView(project, principal);
+    view.statusHistory = statusRows.results.map(({ from_status, to_status, changed_by, changed_at, reason }) => ({
+      fromStatus: from_status,
+      toStatus: to_status,
+      changedAt: changed_at,
+      ...(hasBroadScope ? { changedBy: changed_by, ...(reason ? { reason } : {}) } : {}),
+    }));
+    return c.json({ project: view });
   });
 
   return application;
