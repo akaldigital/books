@@ -1,4 +1,4 @@
 import { createApp } from "./app";
 
-const app = createApp();
+export const app = createApp();
 export default app;

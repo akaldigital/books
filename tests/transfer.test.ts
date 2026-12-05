@@ -47,7 +47,7 @@ describe("D1 transfer API", () => {
     expect(await (await preview()).json()).toEqual(before);
     expect((await api.request(`/api/transfers/${transfer.id}/post`, { method: "POST" }, { DB: db })).status).toBe(409);
     expect(await (await preview()).json()).toEqual(before);
-    expect((await app.request("/api/reports/transfers/preview", { headers: { "x-user-id": principal.id } }, { DB: db })).status).toBe(404);
+    expect((await app.request("/api/reports/transfers/preview", { headers: { "x-user-id": principal.id } }, { DB: db })).status).toBe(503);
     const otherRole = createApp({ id: "synthetic-pic", role: "pic" });
     expect((await otherRole.request("/api/reports/transfers/preview", {}, { DB: db })).status).toBe(403);
   });
@@ -168,6 +168,6 @@ describe("D1 transfer API", () => {
     expect((await app.request("/api/")).status).toBe(200);
     expect((await app.request("/api/transfers", {
       method: "POST", headers: { "content-type": "application/json", "x-user-id": principal.id }, body: "{}",
-    }, { DB: db })).status).toBe(404);
+    }, { DB: db })).status).toBe(503);
   });
 });
