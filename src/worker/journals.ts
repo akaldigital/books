@@ -3,6 +3,15 @@ import { Hono } from "hono";
 type TaxSource = { journalId: string; lineNumber: number };
 type TransactionKind = "manual" | "asset_purchase" | "owner_capital" | "owner_loan" | "tax_payment";
 
+export type ClientSource = {
+  kind: "invoice" | "receipt" | "advance" | "application";
+  clientReference: string;
+  projectId: string | null;
+  invoiceId: string | null;
+  advanceId: string | null;
+  amountMinor: number;
+};
+
 export type JournalLine = { accountId: string; side: "debit" | "credit"; amountMinor: number };
 
 function isJournalLine(value: unknown): value is JournalLine {
@@ -19,7 +28,7 @@ export async function createJournalDraft(
   actor: string,
   draft: {
     effectiveDate: string; evidenceReference: string; lines: JournalLine[];
-    kind?: TransactionKind; taxSource?: TaxSource;
+    kind?: TransactionKind; taxSource?: TaxSource; clientSource?: ClientSource;
   },
 ) {
   const id = crypto.randomUUID();
@@ -36,6 +45,12 @@ export async function createJournalDraft(
       INSERT INTO tax_payment_sources (payment_journal_id, liability_journal_id, liability_line_number)
       VALUES (?, ?, ?)
     `).bind(id, draft.taxSource.journalId, draft.taxSource.lineNumber)] : []),
+    ...(draft.clientSource ? [db.prepare(`
+      INSERT INTO client_journal_sources
+        (journal_id, kind, client_reference, project_id, invoice_id, advance_id, amount_minor)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(id, draft.clientSource.kind, draft.clientSource.clientReference, draft.clientSource.projectId,
+      draft.clientSource.invoiceId, draft.clientSource.advanceId, draft.clientSource.amountMinor)] : []),
   ]);
   return id;
 }
@@ -85,6 +100,43 @@ export async function postReviewedJournal(db: D1Database, id: string, actor: str
                 WHERE journal_id = general_journals.id AND account_id = 'coa-tax-payable' AND side = 'debit'
               )
           ))
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM client_journal_sources AS source
+          WHERE source.journal_id = general_journals.id AND (
+            (source.invoice_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM client_open_positions AS invoice WHERE invoice.journal_id = source.invoice_id
+                AND invoice.kind = 'invoice' AND invoice.client_reference = source.client_reference
+                AND invoice.outstanding_minor >= source.amount_minor
+                AND invoice.effective_date <= general_journals.effective_date
+            ))
+            OR (source.advance_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM client_open_positions AS advance WHERE advance.journal_id = source.advance_id
+                AND advance.kind = 'advance' AND advance.client_reference = source.client_reference
+                AND advance.outstanding_minor >= source.amount_minor
+                AND advance.effective_date <= general_journals.effective_date
+            ))
+            OR (SELECT COUNT(*) FROM general_journal_lines WHERE journal_id = source.journal_id) <> 2
+            OR EXISTS (
+              SELECT 1 FROM general_journal_lines AS line
+              JOIN accounts AS account ON account.id = line.account_id
+              WHERE line.journal_id = source.journal_id AND (
+                line.amount_minor <> source.amount_minor OR NOT (
+                  (source.kind = 'invoice' AND line.side = 'debit'
+                    AND account.id = 'coa-accounts-receivable' AND account.account_class = 'asset' AND account.is_cash_account = 0)
+                  OR (source.kind = 'invoice' AND line.side = 'credit'
+                    AND account.id = 'coa-service-revenue' AND account.account_class = 'income')
+                  OR (source.kind IN ('receipt', 'advance') AND line.side = 'debit' AND account.is_cash_account = 1)
+                  OR (source.kind IN ('receipt', 'application') AND line.side = 'credit'
+                    AND account.id = 'coa-accounts-receivable' AND account.account_class = 'asset' AND account.is_cash_account = 0)
+                  OR (source.kind = 'advance' AND line.side = 'credit'
+                    AND account.id = 'coa-client-advances' AND account.account_class = 'liability')
+                  OR (source.kind = 'application' AND line.side = 'debit'
+                    AND account.id = 'coa-client-advances' AND account.account_class = 'liability')
+                )
+              )
+            )
+          )
         )
     `).bind(actor, postingId, id, id, id),
     db.prepare(`
@@ -254,7 +306,12 @@ export function journalRoutes(isValidDate: (value: unknown) => value is string) 
       SELECT liability_journal_id AS journalId, liability_line_number AS lineNumber
       FROM tax_payment_sources WHERE payment_journal_id = ?
     `).bind(id).first<TaxSource>();
-    return c.json({ journal: { ...journal, lines: lines.results, ...(liability ? { liability } : {}) } });
+    const clientSource = await c.env.DB.prepare(`
+      SELECT kind, client_reference AS clientReference, project_id AS projectId,
+        invoice_id AS invoiceId, advance_id AS advanceId, amount_minor AS amountMinor
+      FROM client_journal_sources WHERE journal_id = ?
+    `).bind(id).first<ClientSource>();
+    return c.json({ journal: { ...journal, lines: lines.results, ...(clientSource ? { clientSource } : {}), ...(liability ? { liability } : {}) } });
   });
 
   return routes;
