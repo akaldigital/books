@@ -1,3 +1,4 @@
+import { journalRoutes } from "./journals";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { createBooksAuth, type BooksEmailDelivery } from "./auth";
 
@@ -11,8 +12,16 @@ const inviteLifetimeMs = 24 * 60 * 60 * 1000;
 const recoveryLifetimeMs = 60 * 60 * 1000;
 const allowedRoles = new Set<Role>(["bookkeeper", "leader", "pic"]);
 
+const accountClasses = new Set(["asset", "liability", "equity", "income", "expense"]);
+
 function isRole(value: unknown): value is Role {
   return typeof value === "string" && allowedRoles.has(value as Role);
+}
+
+function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
 function createOpaqueToken() {
@@ -66,8 +75,88 @@ export function createApp(
     c.set("principal", authorization.principal);
     await next();
   };
+  application.use("/api/journals/*", requireBookkeeper);
+  application.route("/api/journals", journalRoutes(isValidIsoDate));
   application.use("/api/transfers/*", requireBookkeeper);
   application.use("/api/reports/transfers/preview", requireBookkeeper);
+
+  application.get("/api/accounts", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "bookkeeper");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    const result = await c.env.DB.prepare(
+      "SELECT id, name, account_class, is_cash_account FROM accounts ORDER BY account_class, name, id",
+    ).all<{ id: string; name: string; account_class: string; is_cash_account: number }>();
+    return c.json({ accounts: result.results.map(({ id, name, account_class, is_cash_account }) => ({
+      id,
+      name,
+      accountClass: account_class,
+      isCashAccount: is_cash_account === 1,
+    })) });
+  });
+
+  application.patch("/api/accounts/:id", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "bookkeeper");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+
+    let body: { name?: unknown; accountClass?: unknown; isCashAccount?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid account update" }, 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        Object.keys(body).some((key) => !["name", "accountClass", "isCashAccount"].includes(key)) ||
+        Object.keys(body).length === 0) {
+      return c.json({ error: "invalid account update" }, 400);
+    }
+    const name = body.name === undefined ? undefined : typeof body.name === "string" ? body.name.trim() : "";
+    if (name !== undefined && (!name || name.length > 100)) return c.json({ error: "invalid account name" }, 400);
+    if (body.accountClass !== undefined && (typeof body.accountClass !== "string" || !accountClasses.has(body.accountClass))) {
+      return c.json({ error: "invalid account class" }, 400);
+    }
+    if (body.isCashAccount !== undefined && typeof body.isCashAccount !== "boolean") {
+      return c.json({ error: "invalid cash account classification" }, 400);
+    }
+
+    const id = c.req.param("id");
+    const current = await c.env.DB.prepare(
+      "SELECT id, name, account_class, is_cash_account, balance_minor, opening_balance_minor FROM accounts WHERE id = ?",
+    ).bind(id).first<{
+      id: string; name: string; account_class: string; is_cash_account: number;
+      balance_minor: number; opening_balance_minor: number;
+    }>();
+    if (!current) return c.json({ error: "account not found" }, 404);
+
+    const accountClass = body.accountClass === undefined ? current.account_class : body.accountClass as string;
+    const isCashAccount = body.isCashAccount === undefined ? current.is_cash_account === 1 : body.isCashAccount;
+    if (isCashAccount && accountClass !== "asset") {
+      return c.json({ error: "cash accounts must be classified as assets" }, 400);
+    }
+    const classificationChanged = accountClass !== current.account_class || isCashAccount !== (current.is_cash_account === 1);
+    const updated = await c.env.DB.prepare(`
+      UPDATE accounts SET name = ?, account_class = ?, is_cash_account = ?
+      WHERE id = ? AND account_class = ? AND is_cash_account = ?
+        AND (? = 0 OR (
+          balance_minor = 0 AND opening_balance_minor = 0
+          AND NOT EXISTS (SELECT 1 FROM transfers WHERE source_account_id = accounts.id OR destination_account_id = accounts.id)
+          AND NOT EXISTS (SELECT 1 FROM journal_entries WHERE account_id = accounts.id)
+          AND NOT EXISTS (SELECT 1 FROM general_journal_lines WHERE account_id = accounts.id)
+        ))
+    `).bind(name ?? current.name, accountClass, isCashAccount ? 1 : 0, id, current.account_class,
+      current.is_cash_account, classificationChanged ? 1 : 0).run();
+    if (!updated.meta.changes) return c.json({ error: "account is in use or its classification changed" }, 409);
+    return c.json({ account: { id, name: name ?? current.name, accountClass, isCashAccount } });
+  });
 
   application.on(["GET", "POST"], "/api/auth/*", async (c) => {
     if (c.req.path === "/api/auth/request-password-reset" && !emailDelivery) {
@@ -336,7 +425,7 @@ export function createApp(
 
   application.get("/api/reports/transfers/preview", async (c) => {
     const { results } = await c.env.DB.prepare(
-      "SELECT id, name, balance_minor AS balanceMinor FROM accounts ORDER BY id",
+      "SELECT id, name, balance_minor AS balanceMinor FROM accounts WHERE is_cash_account = 1 ORDER BY id",
     ).all<{ id: string; name: string; balanceMinor: number }>();
     return c.json({
       scope: "internal_transfers_only",
@@ -359,9 +448,9 @@ export function createApp(
     const result = await c.env.DB.prepare(`
       INSERT INTO transfers (id, source_account_id, destination_account_id, amount_minor, status, created_by)
       SELECT ?, ?, ?, ?, 'draft', ?
-      WHERE (SELECT COUNT(*) FROM accounts WHERE id IN (?, ?)) = 2
+      WHERE (SELECT COUNT(*) FROM accounts WHERE id IN (?, ?) AND is_cash_account = 1) = 2
     `).bind(id, sourceAccountId, destinationAccountId, amountMinor, principal.id, sourceAccountId, destinationAccountId).run();
-    if (!result.meta.changes) return c.json({ error: "two existing accounts are required" }, 400);
+    if (!result.meta.changes) return c.json({ error: "two cash or bank accounts are required" }, 400);
     return c.json({ id, status: "draft", sourceAccountId, destinationAccountId, amountMinor }, 201);
   });
 

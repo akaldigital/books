@@ -1,3 +1,4 @@
+import { applyTestMigrations } from "./worker-harness";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import app from "../src/worker/index";
@@ -14,11 +15,8 @@ const api = createApp(principal);
 
 beforeAll(async () => {
   db = await miniflare.getD1Database("DB");
-  const migration = await (await import("node:fs/promises")).readFile("migrations/0001_transfers.sql", "utf8");
-  for (const statement of migration.split(";").map((sql) => sql.trim()).filter(Boolean)) {
-    await db.prepare(statement).run();
-  }
-  await db.prepare("INSERT INTO accounts (id, name, balance_minor) VALUES ('cash-a', 'Cash A', 1000), ('cash-b', 'Cash B', 300)").run();
+  await applyTestMigrations(db);
+  await db.prepare("INSERT INTO accounts (id, name, balance_minor, opening_balance_minor, is_cash_account) VALUES ('cash-a', 'Cash A', 1000, 1000, 1), ('cash-b', 'Cash B', 300, 300, 1)").run();
 });
 afterAll(async () => { await miniflare.dispose(); });
 
@@ -73,7 +71,7 @@ describe("D1 transfer API", () => {
     await api.request(`/api/transfers/${id}/review`, { method: "POST" }, { DB: db });
     expect((await api.request(`/api/transfers/${id}/post`, { method: "POST" }, { DB: db })).status).toBe(200);
     expect((await api.request(`/api/transfers/${id}/post`, { method: "POST" }, { DB: db })).status).toBe(409);
-    expect((await db.prepare("SELECT id, balance_minor FROM accounts ORDER BY id").all()).results).toEqual([
+    expect((await db.prepare("SELECT id, balance_minor FROM accounts WHERE is_cash_account = 1 ORDER BY id").all()).results).toEqual([
       { id: "cash-a", balance_minor: 750 }, { id: "cash-b", balance_minor: 550 },
     ]);
     expect(await (await api.request("/api/reports/transfers/preview", {}, { DB: db })).json()).toMatchObject({
