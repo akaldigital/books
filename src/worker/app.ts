@@ -1,3 +1,4 @@
+import { parseSharedCost, projectAmountsJoins, projectAmountsSql, projectFinancialSources, projectFinancialSummary, type ProjectAmounts } from "./project-finance";
 import { completeProject, deliverableRoutes } from "./project-deliverables";
 import { expenseRoutes } from "./expenses";
 import { clientBillingRoutes } from "./client-billing";
@@ -756,6 +757,57 @@ export function createApp(
     return c.json({ project: { id, status: "completed", statusChangedAt: now } });
   });
 
+  application.put("/api/projects/:id/contract", async (c) => {
+    let authorization;
+    try {
+      authorization = await requireRole(c, "bookkeeper");
+    } catch {
+      return c.json({ error: "authorization unavailable" }, 503);
+    }
+    if (authorization.response) return authorization.response;
+    const body = await c.req.json().catch(() => null);
+    const evidenceReference = typeof body?.evidenceReference === "string" ? body.evidenceReference.trim() : "";
+    if (!Number.isSafeInteger(body?.amountMinor) || body.amountMinor < 0 || !evidenceReference || evidenceReference.length > 1000) {
+      return c.json({ error: "valid contract amount and evidence are required" }, 400);
+    }
+    const result = await c.env.DB.prepare(`
+      INSERT INTO project_contract_values (project_id, amount_minor, evidence_reference, recorded_by, recorded_at)
+      SELECT id, ?, ?, ?, ? FROM projects WHERE id = ?
+      ON CONFLICT(project_id) DO UPDATE SET amount_minor = excluded.amount_minor,
+        evidence_reference = excluded.evidence_reference, recorded_by = excluded.recorded_by, recorded_at = excluded.recorded_at
+    `).bind(body.amountMinor, evidenceReference, authorization.principal.id, Date.now(), c.req.param("id")).run();
+    if (!result.meta.changes) return c.json({ error: "project not found" }, 404);
+    return c.json({ contractValueMinor: body.amountMinor });
+  });
+
+  application.post("/api/journals/expenses/:id/project-allocations", async (c) => {
+    const allocation = parseSharedCost(await c.req.json().catch(() => null));
+    if (!allocation) return c.json({ error: "allocation needs a basis and positive amounts for distinct projects" }, 400);
+    const db = c.env.DB;
+    const journalId = c.req.param("id");
+    const source = await db.prepare(`
+      SELECT source.amount_minor FROM expense_journal_sources AS source
+      JOIN general_journals AS journal ON journal.id = source.journal_id AND journal.status = 'posted'
+      WHERE source.journal_id = ? AND source.kind <> 'settlement' AND source.project_id IS NULL
+    `).bind(journalId).first<{ amount_minor: number }>();
+    if (!source || source.amount_minor !== allocation.totalMinor) {
+      return c.json({ error: "shares must total the posted expense without a direct project" }, 409);
+    }
+    try {
+      await db.batch([
+        db.prepare(`
+          INSERT INTO shared_project_costs (journal_id, basis, recorded_by, recorded_at) VALUES (?, ?, ?, ?)
+        `).bind(journalId, allocation.basis, c.get("principal").id, Date.now()),
+        ...allocation.shares.map((share) => db.prepare(`
+          INSERT INTO shared_project_cost_shares (journal_id, project_id, amount_minor) VALUES (?, ?, ?)
+        `).bind(journalId, share.projectId, share.amountMinor)),
+      ]);
+    } catch {
+      return c.json({ error: "expense is already allocated or a project is invalid" }, 409);
+    }
+    return c.json({ journalId, basis: allocation.basis, shares: allocation.shares }, 201);
+  });
+
   const projectView = (row: {
     id: string;
     name: string;
@@ -765,7 +817,7 @@ export function createApp(
     current_target_date: string;
     pic_user_id: string;
     cancellation_reason?: string | null;
-  }, principal: Principal) => {
+  } & ProjectAmounts, principal: Principal) => {
     const view: Record<string, unknown> = {
       id: row.id,
       name: row.name,
@@ -777,6 +829,13 @@ export function createApp(
     };
     const canReadInternalHistory = principal.roles.includes("leader") || principal.roles.includes("bookkeeper");
     if (canReadInternalHistory && row.cancellation_reason) view.cancellationReason = row.cancellation_reason;
+    const summary = projectFinancialSummary(row);
+    if (principal.roles.includes("leader") || principal.roles.includes("pic")) {
+      view.financialSummary = summary;
+    }
+    if (principal.roles.includes("bookkeeper")) {
+      view.financialDetails = summary;
+    }
     return view;
   };
 
@@ -792,10 +851,10 @@ export function createApp(
     if (!mayReadProjects) return c.json({ error: "forbidden" }, 403);
     const hasBroadScope = principal.roles.includes("leader") || principal.roles.includes("bookkeeper");
     const projects = hasBroadScope
-      ? await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL ORDER BY projects.name, projects.id`)
-        .all<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; pic_user_id: string; cancellation_reason: string | null }>()
-      : await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL WHERE project_assignments.pic_user_id = ? ORDER BY projects.name, projects.id`)
-        .bind(principal.id).all<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; pic_user_id: string; cancellation_reason: string | null }>();
+      ? await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id, ${projectAmountsSql} FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL ${projectAmountsJoins} ORDER BY projects.name, projects.id`)
+        .all<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; pic_user_id: string; cancellation_reason: string | null } & ProjectAmounts>()
+      : await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id, ${projectAmountsSql} FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL ${projectAmountsJoins} WHERE project_assignments.pic_user_id = ? ORDER BY projects.name, projects.id`)
+        .bind(principal.id).all<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; pic_user_id: string; cancellation_reason: string | null } & ProjectAmounts>();
     return c.json({ projects: projects.results.map((project) => projectView(project, principal)) });
   });
 
@@ -809,8 +868,8 @@ export function createApp(
     if (!principal) return c.json({ error: "unauthorized" }, 401);
     const mayReadProjects = principal.roles.some((role) => role === "leader" || role === "bookkeeper" || role === "pic");
     if (!mayReadProjects) return c.json({ error: "forbidden" }, 403);
-    const project = await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL WHERE projects.id = ?`)
-      .bind(c.req.param("id")).first<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; cancellation_reason: string | null; pic_user_id: string }>();
+    const project = await c.env.DB.prepare(`SELECT projects.id, projects.name, projects.status, projects.status_changed_at, projects.initial_target_date, projects.current_target_date, projects.cancellation_reason, project_assignments.pic_user_id, ${projectAmountsSql} FROM projects JOIN project_assignments ON project_assignments.project_id = projects.id AND project_assignments.ended_at IS NULL ${projectAmountsJoins} WHERE projects.id = ?`)
+      .bind(c.req.param("id")).first<{ id: string; name: string; status: string; status_changed_at: number; initial_target_date: string; current_target_date: string; cancellation_reason: string | null; pic_user_id: string } & ProjectAmounts>();
     if (!project) return c.json({ error: "project not found" }, 404);
     const hasBroadScope = principal.roles.includes("leader") || principal.roles.includes("bookkeeper");
     if (!hasBroadScope && (!principal.roles.includes("pic") || project.pic_user_id !== principal.id)) {
@@ -826,6 +885,12 @@ export function createApp(
       changedAt: changed_at,
       ...(hasBroadScope ? { changedBy: changed_by, ...(reason ? { reason } : {}) } : {}),
     }));
+    if (principal.roles.includes("bookkeeper")) {
+      view.financialDetails = {
+        ...projectFinancialSummary(project),
+        ...await projectFinancialSources(c.env.DB, project.id),
+      };
+    }
     return c.json({ project: view });
   });
 

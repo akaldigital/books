@@ -19,7 +19,9 @@ const cookies = new Map<string, string>();
 
 beforeAll(async () => {
   db = await miniflare.getD1Database("DB");
-  await applyTestMigrations(db);
+  // Upgrade a database already on Ticket 07.
+  await applyTestMigrations(db, (filename) => !filename.startsWith("0012_"));
+  await applyTestMigrations(db, (filename) => filename.startsWith("0012_"));
   await db.prepare("INSERT INTO accounts (id, name, balance_minor, opening_balance_minor, is_cash_account) VALUES ('cash-b', 'Synthetic Cash', 300, 300, 1)").run();
   const now = Date.now();
   const rolesByUser: Array<{ id: string; roles: string[] }> = [
@@ -358,4 +360,137 @@ describe("Project lifecycle", () => {
     }, { DB: db });
     expect(deniedUnauthenticatedCreate.status).toBe(503);
   }, 30000);
+});
+
+describe("Project finance", () => {
+  it("traces contract, receipts, and cost allocations within each role's project scope", async () => {
+    const leader = "project-leader";
+    const bookkeeper = "project-bookkeeper";
+    const firstPic = "project-pic-own";
+    const secondPic = "project-pic-other";
+    const write = (user: string, path: string, payload?: unknown, method = "POST") =>
+      authenticatedRequest(user, path, {
+        method,
+        ...(payload === undefined ? {} : {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+      });
+    const createProject = async (name: string, picUserId: string) => {
+      const response = await write(leader, "/api/projects", { name, picUserId, initialTargetDate: "2026-12-28" });
+      expect(response.status).toBe(201);
+      return (await response.json<{ project: { id: string } }>()).project.id;
+    };
+    const createDraft = async (path: string, input: unknown) => {
+      const response = await write(bookkeeper, "/api/journals" + path, input);
+      expect(response.status).toBe(201);
+      return (await response.json<{ id: string }>()).id;
+    };
+    const post = async (id: string) => {
+      expect((await write(bookkeeper, "/api/journals/" + id + "/review")).status).toBe(200);
+      expect((await write(bookkeeper, "/api/journals/" + id + "/post")).status).toBe(200);
+    };
+    const projectId = await createProject("Synthetic Finance One", firstPic);
+    const otherProjectId = await createProject("Synthetic Finance Two", secondPic);
+    const path = "/api/projects/" + projectId;
+    const detail = async (user: string, id = projectId) => {
+      const response = await authenticatedRequest(user, "/api/projects/" + id);
+      expect(response.status).toBe(200);
+      return (await response.json<{ project: Record<string, unknown> }>()).project;
+    };
+
+    const contract = { amountMinor: 140, evidenceReference: "synthetic://contract" };
+    expect((await write(firstPic, path + "/contract", contract, "PUT")).status).toBe(403);
+    expect((await write(bookkeeper, path + "/contract", contract, "PUT")).status).toBe(200);
+    const invoice = await createDraft("/client/invoices", {
+      projectId, clientReference: "synthetic-project-client", amountMinor: 40,
+      effectiveDate: "2026-11-30", evidenceReference: "synthetic://project-invoice",
+    });
+    expect(await detail(firstPic)).toMatchObject({
+      financialSummary: { contractValueMinor: 140, billedMinor: 0, outstandingMinor: 0 },
+    });
+    await post(invoice);
+
+    const expense = {
+      amountMinor: 10, counterpartyReference: "synthetic-vendor", category: "honorarium",
+      effectiveDate: "2026-11-30", cashAccountId: "cash-b",
+    };
+    const direct = await createDraft("/expenses/direct", {
+      ...expense, projectId, evidenceReference: "synthetic://project-direct-expense",
+    });
+    await post(direct);
+    const shared = await createDraft("/expenses/direct", {
+      ...expense, evidenceReference: "synthetic://project-shared-expense",
+    });
+    const shares = [{ projectId, amountMinor: 7 }, { projectId: otherProjectId, amountMinor: 3 }];
+    const allocate = (user: string, id: string, amounts = shares) =>
+      write(user, "/api/journals/expenses/" + id + "/project-allocations", { basis: "Synthetic usage records", shares: amounts });
+    expect((await allocate(bookkeeper, direct)).status).toBe(409);
+    expect((await allocate(bookkeeper, shared)).status).toBe(409);
+    await post(shared);
+    expect((await allocate(firstPic, shared)).status).toBe(403);
+    expect((await allocate(leader, shared)).status).toBe(403);
+    expect((await allocate(bookkeeper, shared, [{ projectId, amountMinor: 6 }, shares[1]])).status).toBe(409);
+    const raced = await Promise.all([allocate(bookkeeper, shared), allocate(bookkeeper, shared)]);
+    expect(raced.map(({ status }) => status).sort()).toEqual([201, 409]);
+
+    expect((await write(firstPic, path + "/start")).status).toBe(200);
+    const scope = await write(leader, path + "/deliverables", {
+      evidenceReference: "synthetic://finance-scope", deliverables: ["Agreed result"],
+    }, "PUT");
+    expect(scope.status).toBe(201);
+    const { deliverables } = await scope.json<{ deliverables: Array<{ id: string }> }>();
+    expect((await write(leader, path + "/deliverables/" + deliverables[0].id + "/acceptance", {
+      acceptedOn: "2026-12-01", evidenceReference: "synthetic://finance-acceptance",
+    })).status).toBe(201);
+    expect((await write(leader, path + "/complete")).status).toBe(200);
+    expect(await detail(firstPic)).toMatchObject({
+      status: "completed", financialSummary: { billedMinor: 40, paymentsMinor: 0, outstandingMinor: 40, costsMinor: 17 },
+    });
+    const receipt = await createDraft("/client/receipts", {
+      invoiceId: invoice, amountMinor: 15, cashAccountId: "cash-b",
+      effectiveDate: "2026-12-02", evidenceReference: "synthetic://project-receipt",
+    });
+    await post(receipt);
+    const invoicePosition = await authenticatedRequest(bookkeeper, "/api/journals/client/invoices/" + invoice);
+    expect(invoicePosition.status).toBe(200);
+    expect(await invoicePosition.json()).toMatchObject({
+      outstandingMinor: 25, allocations: [{ journalId: receipt, evidenceReference: "synthetic://project-receipt" }],
+    });
+
+    const picView = await detail(firstPic);
+    expect(picView).toMatchObject({
+      status: "completed",
+      financialSummary: { contractValueMinor: 140, billedMinor: 40, paymentsMinor: 15, outstandingMinor: 25, costsMinor: 17 },
+    });
+    expect(picView).not.toHaveProperty("financialDetails");
+    expect(JSON.stringify(picView)).not.toContain("synthetic://");
+    expect((await authenticatedRequest(secondPic, path)).status).toBe(404);
+    expect((await authenticatedRequest(firstPic, "/api/projects/" + otherProjectId)).status).toBe(404);
+    expect((await authenticatedRequest(firstPic, "/api/journals/" + shared)).status).toBe(403);
+    expect(await detail(bookkeeper)).toMatchObject({
+      financialDetails: {
+        outstandingMinor: 25, costsMinor: 17, contract,
+        sources: expect.arrayContaining([
+          expect.objectContaining({ journalId: invoice, kind: "invoice", amountMinor: 40, evidenceReference: "synthetic://project-invoice" }),
+          expect.objectContaining({ journalId: receipt, kind: "receipt", amountMinor: 15, evidenceReference: "synthetic://project-receipt" }),
+          expect.objectContaining({ journalId: direct, kind: "direct_cost", amountMinor: 10, evidenceReference: "synthetic://project-direct-expense" }),
+          expect.objectContaining({ journalId: shared, kind: "shared_cost", amountMinor: 7,
+            evidenceReference: "synthetic://project-shared-expense", allocationBasis: "Synthetic usage records" }),
+        ]),
+      },
+    });
+    expect(await detail(bookkeeper, otherProjectId)).toMatchObject({
+      financialDetails: { costsMinor: 3, sources: [expect.objectContaining({ journalId: shared, amountMinor: 3 })] },
+    });
+    const { projects } = await (await list(leader)).json<{ projects: Array<Record<string, unknown>> }>();
+    expect(projects).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: projectId, financialSummary: expect.objectContaining({ costsMinor: 17 }) }),
+      expect.objectContaining({ id: otherProjectId, financialSummary: expect.objectContaining({ costsMinor: 3 }) }),
+    ]));
+    expect(JSON.stringify(projects)).not.toContain("synthetic://");
+    expect(await detail("project-bookkeeper-pic")).toMatchObject({
+      financialSummary: { outstandingMinor: 25 }, financialDetails: { outstandingMinor: 25 },
+    });
+  }, 30_000);
 });
