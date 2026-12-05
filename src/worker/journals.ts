@@ -12,6 +12,16 @@ export type ClientSource = {
   amountMinor: number;
 };
 
+export type ExpenseSource = {
+  kind: "direct" | "vendor_bill" | "staff_advance" | "settlement";
+  category: string | null;
+  counterpartyReference: string;
+  projectId: string | null;
+  payableId: string | null;
+  expenseAccountId: string | null;
+  amountMinor: number;
+};
+
 export type JournalLine = { accountId: string; side: "debit" | "credit"; amountMinor: number };
 
 function isJournalLine(value: unknown): value is JournalLine {
@@ -28,7 +38,7 @@ export async function createJournalDraft(
   actor: string,
   draft: {
     effectiveDate: string; evidenceReference: string; lines: JournalLine[];
-    kind?: TransactionKind; taxSource?: TaxSource; clientSource?: ClientSource;
+    kind?: TransactionKind; taxSource?: TaxSource; clientSource?: ClientSource; expenseSource?: ExpenseSource;
   },
 ) {
   const id = crypto.randomUUID();
@@ -51,6 +61,13 @@ export async function createJournalDraft(
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).bind(id, draft.clientSource.kind, draft.clientSource.clientReference, draft.clientSource.projectId,
       draft.clientSource.invoiceId, draft.clientSource.advanceId, draft.clientSource.amountMinor)] : []),
+    ...(draft.expenseSource ? [db.prepare(`
+      INSERT INTO expense_journal_sources
+        (journal_id, kind, category, counterparty_reference, project_id, payable_id, expense_account_id, amount_minor)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(id, draft.expenseSource.kind, draft.expenseSource.category, draft.expenseSource.counterpartyReference,
+      draft.expenseSource.projectId, draft.expenseSource.payableId, draft.expenseSource.expenseAccountId,
+      draft.expenseSource.amountMinor)] : []),
   ]);
   return id;
 }
@@ -133,6 +150,34 @@ export async function postReviewedJournal(db: D1Database, id: string, actor: str
                     AND account.id = 'coa-client-advances' AND account.account_class = 'liability')
                   OR (source.kind = 'application' AND line.side = 'debit'
                     AND account.id = 'coa-client-advances' AND account.account_class = 'liability')
+                )
+              )
+            )
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM expense_journal_sources AS source
+          LEFT JOIN expense_open_payables AS payable ON payable.journal_id = source.payable_id
+          WHERE source.journal_id = general_journals.id AND (
+            (source.kind = 'settlement' AND (payable.journal_id IS NULL OR payable.outstanding_minor < source.amount_minor
+              OR payable.effective_date > general_journals.effective_date))
+            OR (SELECT COUNT(*) FROM general_journal_lines WHERE journal_id = source.journal_id) <> 2
+            OR EXISTS (
+              SELECT 1 FROM general_journal_lines AS line
+              JOIN accounts AS account ON account.id = line.account_id
+              WHERE line.journal_id = source.journal_id AND (
+                line.amount_minor <> source.amount_minor OR NOT (
+                  (source.kind <> 'settlement' AND line.side = 'debit'
+                    AND account.id = source.expense_account_id AND account.account_class = 'expense')
+                  OR (source.kind IN ('direct', 'settlement') AND line.side = 'credit' AND account.is_cash_account = 1)
+                  OR (source.kind = 'vendor_bill' AND line.side = 'credit'
+                    AND account.id = 'coa-vendor-payables' AND account.account_class = 'liability')
+                  OR (source.kind = 'staff_advance' AND line.side = 'credit'
+                    AND account.id = 'coa-staff-reimbursements' AND account.account_class = 'liability')
+                  OR (source.kind = 'settlement' AND line.side = 'debit' AND account.account_class = 'liability'
+                    AND account.id = CASE payable.kind
+                      WHEN 'vendor_bill' THEN 'coa-vendor-payables' WHEN 'staff_advance' THEN 'coa-staff-reimbursements'
+                    END)
                 )
               )
             )
@@ -311,7 +356,12 @@ export function journalRoutes(isValidDate: (value: unknown) => value is string) 
         invoice_id AS invoiceId, advance_id AS advanceId, amount_minor AS amountMinor
       FROM client_journal_sources WHERE journal_id = ?
     `).bind(id).first<ClientSource>();
-    return c.json({ journal: { ...journal, lines: lines.results, ...(clientSource ? { clientSource } : {}), ...(liability ? { liability } : {}) } });
+    const expenseSource = await c.env.DB.prepare(`
+      SELECT kind, category, counterparty_reference AS counterpartyReference, project_id AS projectId,
+        payable_id AS payableId, expense_account_id AS expenseAccountId, amount_minor AS amountMinor
+      FROM expense_journal_sources WHERE journal_id = ?
+    `).bind(id).first<ExpenseSource>();
+    return c.json({ journal: { ...journal, lines: lines.results, ...(clientSource ? { clientSource } : {}), ...(expenseSource ? { expenseSource } : {}), ...(liability ? { liability } : {}) } });
   });
 
   return routes;

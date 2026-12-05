@@ -13,9 +13,9 @@ const api = createTestApp(principal);
 
 beforeAll(async () => {
   db = await miniflare.getD1Database("DB");
-  // Apply billing to a database already on Ticket 05.
+  // Upgrade a database already on Ticket 05 to all current migrations.
   await applyTestMigrations(db, (filename) => filename < "0010" && !filename.startsWith("0005_"));
-  await applyTestMigrations(db, (filename) => filename.startsWith("0005_") || filename.startsWith("0010_"));
+  await applyTestMigrations(db, (filename) => filename.startsWith("0005_") || filename >= "0010");
   await db.prepare("INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('bookkeeper-1', 'Synthetic Bookkeeper', 'billing-harness@example.test', 1, 0, 0)").run();
   await db.prepare("INSERT INTO accounts (id, name, balance_minor, opening_balance_minor, is_cash_account) VALUES ('cash-b', 'Cash B', 300, 300, 1)").run();
   await db.prepare(`

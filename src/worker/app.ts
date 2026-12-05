@@ -1,3 +1,4 @@
+import { expenseRoutes } from "./expenses";
 import { clientBillingRoutes } from "./client-billing";
 import { journalRoutes } from "./journals";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
@@ -78,6 +79,7 @@ export function createApp(
   };
   application.use("/api/journals/*", requireBookkeeper);
   application.route("/api/journals/client", clientBillingRoutes(isValidIsoDate));
+  application.route("/api/journals/expenses", expenseRoutes(isValidIsoDate));
   application.route("/api/journals", journalRoutes(isValidIsoDate));
   application.use("/api/transfers/*", requireBookkeeper);
   application.use("/api/reports/transfers/preview", requireBookkeeper);
